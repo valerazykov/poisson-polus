@@ -2,6 +2,7 @@
 #define SUPERCOMP_COMMON_HPP
 
 #include <cstddef>
+#include <iosfwd>
 #include <string>
 #include <vector>
 
@@ -12,14 +13,21 @@ const double xmin = -2.0, xmax = 3.0, ymin = -1.0, ymax = 4.0;
 
 struct Settings {
     int m = 80, n = 80, threads = 0, max_iterations = 0;
+    int fixed_iterations = 0;
     double tolerance = 1e-10, relative_residual = 1e-8;
     std::string output, history, system;
 };
+
+// Local wall-clock times in seconds. MPI combines each phase with MPI_MAX.
+enum Phase { ASSEMBLY, INIT, MATVEC, UPDATE, ROLLBACK, EXACT, DIRECTION,
+             PACK, UNPACK, HALO, REDUCE, DIAGNOSE, DIAG_COMM, ALLOCATE, RELEASE,
+             PHASES };
 
 struct Grid {
     int m, n, stride;
     std::size_t size;
     double hx, hy, area, epsilon, cx, cy;
+    double assembly_seconds = 0.0;
     std::vector<double> fraction, diagonal, rhs;
     Grid(int m_, int n_);
     std::size_t index(int i, int j) const {
@@ -51,6 +59,22 @@ struct Result {
     int iterations = 0, threads = 1, restarts = 0, energy_increases = 0;
     bool converged = false;
     double step_norm = 0.0, relative_residual = 0.0, energy = 0.0, seconds = 0.0;
+    double timing[PHASES] = {};
+};
+
+// The ordinary stopping criterion and a fixed-work benchmark have different
+// success conditions. In both modes we report the actual convergence flag.
+void validate_settings(Settings& s);
+bool successful(const Settings& s, const Result& r, double residual);
+void write_timing(std::ostream& out, const double* timing);
+
+struct Measurement {
+    Result result;
+    double epsilon = 0, residual = 0, triangle_area = 0, minimum = 0, maximum = 0, norm = 0;
+    double setup = 0, io = 0, mpi_init = 0, mpi_finalize = 0, total = 0;
+    void release_vectors();
+    void print(const char* version, const Settings& s, int processes=0,
+               const int* dims=nullptr) const;
 };
 
 Result solve(const Grid& g, const Settings& settings);

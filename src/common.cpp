@@ -6,6 +6,7 @@
 #include <cstring>
 #include <fstream>
 #include <iomanip>
+#include <iostream>
 #include <limits>
 #include <stdexcept>
 
@@ -50,6 +51,68 @@ double wall_time() {
         std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 
+void validate_settings(Settings& s) {
+    const long long unknowns = static_cast<long long>(s.m-1)*(s.n-1);
+    if (s.m < 4 || s.n < 4 || unknowns > 500000000)
+        throw std::runtime_error("Require M,N >= 4 and at most 500 million unknowns");
+    if (s.fixed_iterations) {
+        if (s.max_iterations || s.fixed_iterations > unknowns)
+            throw std::runtime_error("Use --fixed-iters alone with K <= number of unknowns");
+        s.max_iterations = s.fixed_iterations;
+    }
+}
+
+bool successful(const Settings& s, const Result& r, double residual) {
+    if (!std::isfinite(residual) || !std::isfinite(r.energy) ||
+        !std::isfinite(r.step_norm)) return false;
+    if (s.fixed_iterations) return r.iterations == s.fixed_iterations;
+    return r.converged && residual <= 1.01*s.relative_residual;
+}
+
+void write_timing(std::ostream& out, const double* timing) {
+    static const char* names[] = {
+        "assembly", "init", "matvec", "update", "rollback", "exact", "direction",
+        "pack", "unpack", "halo", "reduce", "diagnose", "diag_comm", "allocate", "release"
+    };
+    static_assert(sizeof(names)/sizeof(*names) == PHASES, "Incomplete timing labels");
+    out << '{';
+    for (int i=0; i<PHASES; ++i) {
+        if (i) out << ',';
+        out << '"' << names[i] << "\":" << timing[i];
+    }
+    out << '}';
+}
+
+void Measurement::release_vectors() {
+    std::vector<double>().swap(result.correction);
+    std::vector<History>().swap(result.history);
+}
+
+void Measurement::print(const char* version, const Settings& s, int processes,
+                        const int* dims) const {
+    const Result& r = result;
+    const bool converged = r.converged && std::isfinite(residual) && residual <= 1.01*s.relative_residual;
+    std::cout << std::setprecision(17)
+              << "{\"implementation\":\"" << version << "\",\"m\":" << s.m
+              << ",\"n\":" << s.n << ",\"threads\":" << r.threads;
+    if (processes)
+        std::cout << ",\"processes\":" << processes << ",\"proc_grid\":[" << dims[0] << ',' << dims[1] << ']';
+    std::cout << ",\"iterations\":" << r.iterations << ",\"fixed_iterations\":" << s.fixed_iterations
+              << ",\"converged\":" << (converged ? "true" : "false")
+              << ",\"tol\":" << s.tolerance << ",\"rtol\":" << s.relative_residual
+              << ",\"epsilon\":" << epsilon << ",\"setup_seconds\":" << setup
+              << ",\"solve_seconds\":" << r.seconds << ",\"total_seconds\":" << total
+              << ",\"io_seconds\":" << io << ",\"mpi_init_seconds\":" << mpi_init
+              << ",\"mpi_finalize_seconds\":" << mpi_finalize
+              << ",\"step_norm\":" << r.step_norm << ",\"true_relative_residual\":" << residual
+              << ",\"energy\":" << r.energy << ",\"restarts\":" << r.restarts
+              << ",\"energy_increases\":" << r.energy_increases << ",\"triangle_area\":" << triangle_area
+              << ",\"u_min\":" << minimum << ",\"u_max\":" << maximum << ",\"u_norm_D\":" << norm
+              << ",\"timing\":";
+    write_timing(std::cout,r.timing);
+    std::cout << "}\n";
+}
+
 bool inside_triangle(double x, double y) {
     // Include boundary nodes despite the rounding of grid coordinates.
     const double tolerance = 64.0 * std::numeric_limits<double>::epsilon()
@@ -84,6 +147,10 @@ Grid::Grid(int m_, int n_) : m(m_), n(n_), stride(n + 1),
     // continuous eigenvalue 2. Thus the change w=sin(x+y)+s is algebraic.
     const double lambda = 4.0 * cx * std::pow(std::sin(0.5 * hx), 2)
                         + 4.0 * cy * std::pow(std::sin(0.5 * hy), 2);
+    const double start = wall_time();
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static)
+#endif
     for (int i = 1; i < m; ++i) {
         for (int j = 1; j < n; ++j) {
             const std::size_t k = index(i, j);
@@ -92,6 +159,7 @@ Grid::Grid(int m_, int n_) : m(m_), n(n_), stride(n + 1),
             rhs[k] = fraction[k] - lambda * std::sin(x(i) + y(j));
         }
     }
+    assembly_seconds = wall_time() - start;
 }
 
 void write_solution(const std::string& path, const Grid& g, const Result& r) {

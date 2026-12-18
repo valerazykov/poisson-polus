@@ -16,6 +16,7 @@ struct Grid {
     int nx, ny, stride, left, right, down, up;
     std::size_t size;
     double hx, hy, area, epsilon, cx, cy;
+    double assembly_seconds = 0.0, allocation_seconds = 0.0;
     MPI_Comm comm;
     std::vector<double> diagonal, rhs;
     std::vector<double> send_low, send_high, recv_low, recv_high;
@@ -29,7 +30,7 @@ struct Grid {
     }
     double x(int i) const { return xmin+(owned_begin[0]+i-1)*hx; }
     double y(int j) const { return ymin+(owned_begin[1]+j-1)*hy; }
-    void exchange(std::vector<double>& v);
+    void exchange(std::vector<double>& v, double* timing = nullptr);
     double apply(const std::vector<double>& v, std::size_t k) const {
         return diagonal[k]*v[k]-cx*(v[k-stride]+v[k+stride])
                                 -cy*(v[k-1]+v[k+1]);

@@ -1,11 +1,14 @@
 #include "mpi.hpp"
+#include <algorithm>
 #include <cmath>
-#include <iomanip>
 #include <iostream>
 #include <stdexcept>
 #include <string>
 
 namespace {
+using poisson::wall_time;
+const char* version = "mpi";
+
 int integer(const std::string& value) {
     std::size_t used=0;
     const long v=std::stol(value,&used);
@@ -19,83 +22,133 @@ double positive(const std::string& value) {
     return v;
 }
 
-int run(int argc, char** argv) {
-    int rank;
-    MPI_Comm_rank(MPI_COMM_WORLD,&rank);
+struct Options {
     poisson::Settings s;
     int px=0, py=0;
     bool decomposition_only=false;
     std::string metadata;
+};
+
+bool parse(int argc, char** argv, Options& options, int rank) {
+    poisson::Settings& s=options.s;
     for (int k=1; k<argc; ++k) {
         const std::string key=argv[k];
         if (key=="--help") {
-            if (rank==0) std::cout << "Usage: poisson_mpi [--m M --n N] [--px PX --py PY]\n"
-                "  [--tol 1e-10 --rtol 1e-8 --max-iters K]\n"
+            if (rank==0) std::cout << "Usage: poisson_" << version << " [--m M --n N] [--px PX --py PY]\n"
+                "  [--tol 1e-10 --rtol 1e-8] [--max-iters K | --fixed-iters K]\n"
                 "  [--output solution.bin --history history.csv --metadata ranks.json]\n"
                 "  [--decomposition-only]\n";
-            return 0;
+            return false;
         }
-        if (key=="--decomposition-only") { decomposition_only=true; continue; }
+        if (key=="--decomposition-only") { options.decomposition_only=true; continue; }
         if (++k==argc) throw std::runtime_error("Missing value for "+key);
         const std::string value=argv[k];
         if (key=="--m") s.m=integer(value);
         else if (key=="--n") s.n=integer(value);
-        else if (key=="--px") px=integer(value);
-        else if (key=="--py") py=integer(value);
+        else if (key=="--px") options.px=integer(value);
+        else if (key=="--py") options.py=integer(value);
         else if (key=="--tol") s.tolerance=positive(value);
         else if (key=="--rtol") s.relative_residual=positive(value);
         else if (key=="--max-iters") s.max_iterations=integer(value);
+        else if (key=="--fixed-iters") {
+            s.fixed_iterations=integer(value);
+            if (!s.fixed_iterations) throw std::runtime_error("Require --fixed-iters K > 0");
+        }
         else if (key=="--output") s.output=value;
         else if (key=="--history") s.history=value;
-        else if (key=="--metadata") metadata=value;
+        else if (key=="--metadata") options.metadata=value;
         else throw std::runtime_error("Unknown option: "+key);
     }
-    if (s.m<4 || s.n<4 || static_cast<long long>(s.m-1)*(s.n-1)>100000000)
-        throw std::runtime_error("Require M,N >= 4 and at most 100 million unknowns");
-    const double setup_start=MPI_Wtime();
-    poisson::distributed::Grid g(s.m,s.n,px,py,!decomposition_only);
-    const double local_setup=MPI_Wtime()-setup_start;
-    double setup_seconds;
-    MPI_Allreduce(&local_setup,&setup_seconds,1,MPI_DOUBLE,MPI_MAX,g.comm);
-    if (!metadata.empty()) poisson::distributed::write_metadata(metadata,g);
-    if (decomposition_only) {
-        if (rank==0) std::cout << "{\"implementation\":\"mpi\",\"m\":" << g.m << ",\"n\":" << g.n
-            << ",\"processes\":" << g.processes << ",\"proc_grid\":[" << g.dims[0] << ',' << g.dims[1]
-            << "],\"decomposition_only\":true}\n";
-        return 0;
+    poisson::validate_settings(s);
+    return true;
+}
+
+// The maximum of each phase is useful even if the slowest ranks differ.
+// These maxima are not added to obtain either total or solve time.
+void reduce_timings(poisson::Measurement& stats) {
+    double local[poisson::PHASES+3], global[poisson::PHASES+3];
+    std::copy(stats.result.timing,stats.result.timing+poisson::PHASES,local);
+    local[poisson::PHASES]=stats.setup;
+    local[poisson::PHASES+1]=stats.io;
+    local[poisson::PHASES+2]=stats.mpi_init;
+    MPI_Allreduce(local,global,poisson::PHASES+3,MPI_DOUBLE,MPI_MAX,MPI_COMM_WORLD);
+    std::copy(global,global+poisson::PHASES,stats.result.timing);
+    stats.setup=global[poisson::PHASES];
+    stats.io=global[poisson::PHASES+1];
+    stats.mpi_init=global[poisson::PHASES+2];
+}
+
+void run(const Options& options, poisson::Measurement& stats, int dims[2]) {
+    const poisson::Settings& s=options.s;
+    const double setup_start=wall_time();
+    double release_start;
+    {
+        const bool host_fields=!options.decomposition_only;
+        poisson::distributed::Grid g(s.m,s.n,options.px,options.py,host_fields);
+        stats.setup=wall_time()-setup_start;
+        stats.epsilon=g.epsilon;
+        std::copy(g.dims,g.dims+2,dims);
+        if (!options.metadata.empty()) {
+            const double start=wall_time();
+            poisson::distributed::write_metadata(options.metadata,g);
+            stats.io+=wall_time()-start;
+        }
+        if (options.decomposition_only) {
+            if (g.rank==0) std::cout << "{\"implementation\":\"" << version << "\",\"m\":" << g.m
+                << ",\"n\":" << g.n << ",\"processes\":" << g.processes << ",\"proc_grid\":["
+                << dims[0] << ',' << dims[1] << "],\"decomposition_only\":true}\n";
+            return;
+        }
+        poisson::Result& r=stats.result;
+        poisson::distributed::Diagnostics d;
+        r=poisson::distributed::solve(g,s);
+        r.timing[poisson::ASSEMBLY]=g.assembly_seconds;
+        r.timing[poisson::ALLOCATE]+=g.allocation_seconds;
+        d=poisson::distributed::diagnose(g,r);
+        stats.minimum=d.minimum;
+        stats.maximum=d.maximum;
+        stats.norm=d.norm;
+        stats.triangle_area=d.triangle_area;
+        stats.residual=d.residual;
+        const double io_start=wall_time();
+        if (!s.output.empty()) poisson::distributed::write_field(s.output,g,r);
+        if (!s.history.empty() && g.rank==0) poisson::write_history(s.history,r);
+        release_start=wall_time();
+        stats.io+=release_start-io_start;
+        stats.release_vectors();
     }
-    poisson::Result r=poisson::distributed::solve(g,s);
-    const poisson::distributed::Diagnostics d=poisson::distributed::diagnose(g,r);
-    const bool success=r.converged && std::isfinite(d.residual) && d.residual<=1.01*s.relative_residual;
-    if (!s.output.empty()) poisson::distributed::write_field(s.output,g,r);
-    if (!s.history.empty() && rank==0) poisson::write_history(s.history,r);
-    if (rank==0) std::cout << std::setprecision(17)
-        << "{\"implementation\":\"mpi\",\"m\":" << g.m << ",\"n\":" << g.n
-        << ",\"processes\":" << g.processes << ",\"threads\":1,\"proc_grid\":[" << g.dims[0] << ',' << g.dims[1]
-        << "],\"iterations\":" << r.iterations << ",\"converged\":" << (success?"true":"false")
-        << ",\"tol\":" << s.tolerance << ",\"rtol\":" << s.relative_residual
-        << ",\"epsilon\":" << g.epsilon << ",\"setup_seconds\":" << setup_seconds
-        << ",\"solve_seconds\":" << r.seconds << ",\"step_norm\":" << r.step_norm
-        << ",\"true_relative_residual\":" << d.residual << ",\"energy\":" << r.energy
-        << ",\"restarts\":" << r.restarts << ",\"energy_increases\":" << r.energy_increases
-        << ",\"triangle_area\":" << d.triangle_area << ",\"u_min\":" << d.minimum
-        << ",\"u_max\":" << d.maximum << ",\"u_norm_D\":" << d.norm << "}\n";
-    return success ? 0 : 2;
+    stats.result.timing[poisson::RELEASE]+=wall_time()-release_start;
+    reduce_timings(stats);
 }
 } // namespace
 
 int main(int argc, char** argv) {
+    const double start=wall_time();
     MPI_Init(&argc,&argv);
-    int code=1;
+    poisson::Measurement stats;
+    stats.mpi_init=wall_time()-start;
+    int rank, processes, dims[2]={0,0};
+    MPI_Comm_rank(MPI_COMM_WORLD,&rank);
+    MPI_Comm_size(MPI_COMM_WORLD,&processes);
+    Options options;
+    bool report=false;
     try {
-        code=run(argc,argv);
+        if (parse(argc,argv,options,rank)) {
+            run(options,stats,dims);
+            report=!options.decomposition_only;
+        }
     } catch (const std::exception& e) {
-        int rank; MPI_Comm_rank(MPI_COMM_WORLD,&rank);
         std::cerr << "Rank " << rank << ": " << e.what() << std::endl;
-        // A local I/O/allocation failure must not leave other ranks waiting.
         MPI_Abort(MPI_COMM_WORLD,1);
         return 1;
     }
+    const double finish=wall_time();
     MPI_Finalize();
-    return code;
+    const double end=wall_time();
+    if (!report) return 0;
+    // Once MPI has stopped, only the reporting rank's clock is available.
+    stats.mpi_finalize=end-finish;
+    stats.total=end-start;
+    if (rank==0) stats.print(version,options.s,processes,dims);
+    return poisson::successful(options.s,stats.result,stats.residual) ? 0 : 2;
 }
