@@ -72,7 +72,9 @@ bool successful(const Settings& s, const Result& r, double residual) {
 void write_timing(std::ostream& out, const double* timing) {
     static const char* names[] = {
         "assembly", "init", "matvec", "update", "rollback", "exact", "direction",
-        "pack", "unpack", "halo", "reduce", "diagnose", "diag_comm", "allocate", "release"
+        "pack", "unpack", "halo", "reduce", "h2d", "d2h", "gpu_reduce", "gpu_setup",
+        "gpu_finish", "diagnose", "diag_comm", "allocate", "release",
+        "cut_cells", "assemble_bulk", "apply_cuts", "halo_h2d", "halo_d2h"
     };
     static_assert(sizeof(names)/sizeof(*names) == PHASES, "Incomplete timing labels");
     out << '{';
@@ -89,7 +91,7 @@ void Measurement::release_vectors() {
 }
 
 void Measurement::print(const char* version, const Settings& s, int processes,
-                        const int* dims) const {
+                        const int* dims, const std::string& devices) const {
     const Result& r = result;
     const bool converged = r.converged && std::isfinite(residual) && residual <= 1.01*s.relative_residual;
     std::cout << std::setprecision(17)
@@ -97,6 +99,7 @@ void Measurement::print(const char* version, const Settings& s, int processes,
               << ",\"n\":" << s.n << ",\"threads\":" << r.threads;
     if (processes)
         std::cout << ",\"processes\":" << processes << ",\"proc_grid\":[" << dims[0] << ',' << dims[1] << ']';
+    if (!devices.empty()) std::cout << ",\"gpus\":" << devices;
     std::cout << ",\"iterations\":" << r.iterations << ",\"fixed_iterations\":" << s.fixed_iterations
               << ",\"converged\":" << (converged ? "true" : "false")
               << ",\"tol\":" << s.tolerance << ",\"rtol\":" << s.relative_residual

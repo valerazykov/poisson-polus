@@ -20,8 +20,9 @@ struct Settings {
 
 // Local wall-clock times in seconds. MPI combines each phase with MPI_MAX.
 enum Phase { ASSEMBLY, INIT, MATVEC, UPDATE, ROLLBACK, EXACT, DIRECTION,
-             PACK, UNPACK, HALO, REDUCE, DIAGNOSE, DIAG_COMM, ALLOCATE, RELEASE,
-             PHASES };
+             PACK, UNPACK, HALO, REDUCE, H2D, D2H, GPU_REDUCE, GPU_SETUP,
+             GPU_FINISH, DIAGNOSE, DIAG_COMM, ALLOCATE, RELEASE,
+             CUT_CELLS, ASSEMBLE_BULK, APPLY_CUTS, HALO_H2D, HALO_D2H, PHASES };
 
 struct Grid {
     int m, n, stride;
@@ -74,7 +75,7 @@ struct Measurement {
     double setup = 0, io = 0, mpi_init = 0, mpi_finalize = 0, total = 0;
     void release_vectors();
     void print(const char* version, const Settings& s, int processes=0,
-               const int* dims=nullptr) const;
+               const int* dims=nullptr, const std::string& devices="") const;
 };
 
 Result solve(const Grid& g, const Settings& settings);

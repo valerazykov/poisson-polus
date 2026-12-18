@@ -1,5 +1,7 @@
 #include "mpi.hpp"
-#if   defined(_OPENMP)
+#ifdef POISSON_CUDA
+#include "cuda.hpp"
+#elif defined(_OPENMP)
 #include <omp.h>
 #endif
 #include <algorithm>
@@ -10,7 +12,9 @@
 
 namespace {
 using poisson::wall_time;
-#if   defined(_OPENMP)
+#ifdef POISSON_CUDA
+const char* version = "cuda";
+#elif defined(_OPENMP)
 const char* version = "hybrid";
 #else
 const char* version = "mpi";
@@ -91,7 +95,7 @@ void reduce_timings(poisson::Measurement& stats) {
     stats.mpi_init=global[poisson::PHASES+2];
 }
 
-void run(const Options& options, poisson::Measurement& stats, int dims[2]) {
+void run(const Options& options, poisson::Measurement& stats, int dims[2], std::string& devices) {
     const poisson::Settings& s=options.s;
 #ifdef _OPENMP
     omp_set_dynamic(0);
@@ -100,7 +104,11 @@ void run(const Options& options, poisson::Measurement& stats, int dims[2]) {
     const double setup_start=wall_time();
     double release_start;
     {
+#ifdef POISSON_CUDA
+        const bool host_fields=false;
+#else
         const bool host_fields=!options.decomposition_only;
+#endif
         poisson::distributed::Grid g(s.m,s.n,options.px,options.py,host_fields);
         stats.setup=wall_time()-setup_start;
         stats.epsilon=g.epsilon;
@@ -118,10 +126,16 @@ void run(const Options& options, poisson::Measurement& stats, int dims[2]) {
         }
         poisson::Result& r=stats.result;
         poisson::distributed::Diagnostics d;
+#ifdef POISSON_CUDA
+        r=poisson::distributed::solve_cuda(g,s,d,devices);
+        stats.setup+=r.timing[poisson::GPU_SETUP];
+#else
+        (void)devices;
         r=poisson::distributed::solve(g,s);
         r.timing[poisson::ASSEMBLY]=g.assembly_seconds;
         r.timing[poisson::ALLOCATE]+=g.allocation_seconds;
         d=poisson::distributed::diagnose(g,r);
+#endif
         stats.minimum=d.minimum;
         stats.maximum=d.maximum;
         stats.norm=d.norm;
@@ -153,6 +167,7 @@ int main(int argc, char** argv) {
     MPI_Comm_rank(MPI_COMM_WORLD,&rank);
     MPI_Comm_size(MPI_COMM_WORLD,&processes);
     Options options;
+    std::string devices;
     bool report=false;
     try {
 #ifdef _OPENMP
@@ -160,7 +175,7 @@ int main(int argc, char** argv) {
             throw std::runtime_error("MPI_THREAD_FUNNELED is unavailable");
 #endif
         if (parse(argc,argv,options,rank)) {
-            run(options,stats,dims);
+            run(options,stats,dims,devices);
             report=!options.decomposition_only;
         }
     } catch (const std::exception& e) {
@@ -175,6 +190,6 @@ int main(int argc, char** argv) {
     // Once MPI has stopped, only the reporting rank's clock is available.
     stats.mpi_finalize=end-finish;
     stats.total=end-start;
-    if (rank==0) stats.print(version,options.s,processes,dims);
+    if (rank==0) stats.print(version,options.s,processes,dims,devices);
     return poisson::successful(options.s,stats.result,stats.residual) ? 0 : 2;
 }
