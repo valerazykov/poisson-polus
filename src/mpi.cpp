@@ -10,6 +10,9 @@
 #include <sstream>
 #include <stdexcept>
 #include <unistd.h>
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 #ifdef __linux__
 #include <sched.h>
 #endif
@@ -130,6 +133,9 @@ Grid::Grid(int m_, int n_, int px, int py, bool allocate)
     const double lambda=4.0*cx*std::pow(std::sin(0.5*hx),2)
                        +4.0*cy*std::pow(std::sin(0.5*hy),2);
     const double start=MPI_Wtime();
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static)
+#endif
     for (int i=1; i<=nx; ++i)
         for (int j=1; j<=ny; ++j) {
             const std::size_t k=index(i,j);
@@ -195,7 +201,13 @@ Result solve(Grid& g, const Settings& s) {
     // The local loops finish before control returns to the MPI thread.
     // Reduce scalar variables, not array sections (OpenMP 3.1 on Polus).
     double rho=0.0, b2=0.0, energy=0.0;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) reduction(+:rho,b2)
+#endif
     for (int i=1; i<=g.nx; ++i) {
+#ifdef _OPENMP
+        if (i==1) out.threads=omp_get_num_threads();
+#endif
         for (int j=1; j<=g.ny; ++j) {
             const std::size_t k=g.index(i,j);
             r[k]=g.rhs[k]; z[k]=r[k]/g.diagonal[k]; p[k]=z[k];
@@ -212,6 +224,9 @@ Result solve(Grid& g, const Settings& s) {
         g.exchange(p,out.timing);
         double pap=0.0;
         t=MPI_Wtime();
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) reduction(+:pap)
+#endif
         for (int i=1; i<=g.nx; ++i)
             for (int j=1; j<=g.ny; ++j) {
                 const std::size_t k=g.index(i,j);
@@ -224,6 +239,9 @@ Result solve(Grid& g, const Settings& s) {
         // rho, residual squared, step squared and energy need one reduction.
         double next_rho=0.0, r2=0.0, step2=0.0, next_energy=0.0;
         t=MPI_Wtime();
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) reduction(+:next_rho,r2,step2,next_energy)
+#endif
         for (int i=1; i<=g.nx; ++i)
             for (int j=1; j<=g.ny; ++j) {
                 const std::size_t k=g.index(i,j);
@@ -245,6 +263,9 @@ Result solve(Grid& g, const Settings& s) {
             if (increased) {
                 ++out.energy_increases;
                 t=MPI_Wtime();
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static)
+#endif
                 for (int i=1; i<=g.nx; ++i)
                     for (int j=1; j<=g.ny; ++j) {
                         const std::size_t k=g.index(i,j); x[k]-=alpha*p[k];
@@ -255,6 +276,9 @@ Result solve(Grid& g, const Settings& s) {
             g.exchange(x,out.timing);
             next_rho=r2=next_energy=0.0;
             t=MPI_Wtime();
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) reduction(+:next_rho,r2,next_energy)
+#endif
             for (int i=1; i<=g.nx; ++i)
                 for (int j=1; j<=g.ny; ++j) {
                     const std::size_t k=g.index(i,j);
@@ -275,6 +299,9 @@ Result solve(Grid& g, const Settings& s) {
         if (out.converged) break;
         const double beta=restart ? 0.0 : next_rho/rho;
         t=MPI_Wtime();
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static)
+#endif
         for (int i=1; i<=g.nx; ++i)
             for (int j=1; j<=g.ny; ++j) {
                 const std::size_t k=g.index(i,j); p[k]=z[k]+beta*p[k];
@@ -301,6 +328,9 @@ Diagnostics diagnose(Grid& g, Result& r) {
     long double residual2=0.0L, rhs2=0.0L, area=0.0L, norm2=0.0L;
     double low=std::numeric_limits<double>::infinity(), high=-low;
     t=MPI_Wtime();
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) reduction(+:residual2,rhs2,area,norm2) reduction(min:low) reduction(max:high)
+#endif
     for (int i=1; i<=g.nx; ++i)
         for (int j=1; j<=g.ny; ++j) {
             const std::size_t k=g.index(i,j);
@@ -375,6 +405,23 @@ void write_metadata(const std::string& path, const Grid& g) {
           << "],\"owned_begin\":[" << g.owned_begin[0] << ',' << g.owned_begin[1]
           << "],\"owned_end\":[" << g.owned_end[0] << ',' << g.owned_end[1]
           << "],\"hostname\":" << quoted(hostname) << ",\"cpu_ids\":" << cpus;
+#ifdef _OPENMP
+    std::vector<std::string> masks(omp_get_max_threads());
+    int threads=0;
+#pragma omp parallel
+    {
+        const int tid=omp_get_thread_num();
+        if (tid==0) threads=omp_get_num_threads();
+        masks[tid]=cpu_list();
+    }
+    local << ",\"thread_cpu_ids\":[";
+    for (int tid=0; tid<threads; ++tid) {
+        if (masks[tid].empty()) throw std::runtime_error("OpenMP thread affinity query failed");
+        if (tid) local << ',';
+        local << masks[tid];
+    }
+    local << ']';
+#endif
     local << '}';
     const std::string own=local.str();
     const int length=static_cast<int>(own.size());

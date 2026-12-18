@@ -1,4 +1,7 @@
 #include "mpi.hpp"
+#if   defined(_OPENMP)
+#include <omp.h>
+#endif
 #include <algorithm>
 #include <cmath>
 #include <iostream>
@@ -7,7 +10,11 @@
 
 namespace {
 using poisson::wall_time;
+#if   defined(_OPENMP)
+const char* version = "hybrid";
+#else
 const char* version = "mpi";
+#endif
 
 int integer(const std::string& value) {
     std::size_t used=0;
@@ -35,6 +42,9 @@ bool parse(int argc, char** argv, Options& options, int rank) {
         const std::string key=argv[k];
         if (key=="--help") {
             if (rank==0) std::cout << "Usage: poisson_" << version << " [--m M --n N] [--px PX --py PY]\n"
+#ifdef _OPENMP
+                "  [--threads T]\n"
+#endif
                 "  [--tol 1e-10 --rtol 1e-8] [--max-iters K | --fixed-iters K]\n"
                 "  [--output solution.bin --history history.csv --metadata ranks.json]\n"
                 "  [--decomposition-only]\n";
@@ -47,6 +57,9 @@ bool parse(int argc, char** argv, Options& options, int rank) {
         else if (key=="--n") s.n=integer(value);
         else if (key=="--px") options.px=integer(value);
         else if (key=="--py") options.py=integer(value);
+#ifdef _OPENMP
+        else if (key=="--threads") s.threads=integer(value);
+#endif
         else if (key=="--tol") s.tolerance=positive(value);
         else if (key=="--rtol") s.relative_residual=positive(value);
         else if (key=="--max-iters") s.max_iterations=integer(value);
@@ -80,6 +93,10 @@ void reduce_timings(poisson::Measurement& stats) {
 
 void run(const Options& options, poisson::Measurement& stats, int dims[2]) {
     const poisson::Settings& s=options.s;
+#ifdef _OPENMP
+    omp_set_dynamic(0);
+    if (s.threads) omp_set_num_threads(s.threads);
+#endif
     const double setup_start=wall_time();
     double release_start;
     {
@@ -124,7 +141,12 @@ void run(const Options& options, poisson::Measurement& stats, int dims[2]) {
 
 int main(int argc, char** argv) {
     const double start=wall_time();
+#ifdef _OPENMP
+    int provided;
+    MPI_Init_thread(&argc,&argv,MPI_THREAD_FUNNELED,&provided);
+#else
     MPI_Init(&argc,&argv);
+#endif
     poisson::Measurement stats;
     stats.mpi_init=wall_time()-start;
     int rank, processes, dims[2]={0,0};
@@ -133,6 +155,10 @@ int main(int argc, char** argv) {
     Options options;
     bool report=false;
     try {
+#ifdef _OPENMP
+        if (provided<MPI_THREAD_FUNNELED)
+            throw std::runtime_error("MPI_THREAD_FUNNELED is unavailable");
+#endif
         if (parse(argc,argv,options,rank)) {
             run(options,stats,dims);
             report=!options.decomposition_only;
