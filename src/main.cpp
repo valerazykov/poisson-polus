@@ -31,7 +31,7 @@ int main(int argc,char** argv) {
         for (int k=1; k<argc; ++k) {
             const std::string key=argv[k];
             if (key=="--help") {
-                std::cout << "Usage: poisson_seq [--m M --n N]\n"
+                std::cout << "Usage: poisson_seq|poisson_omp [--m M --n N] [--threads P]\n"
                              "  [--tol 1e-10 --rtol 1e-8 --max-iters K]\n"
                              "  [--output solution.bin --history history.csv --dump-system system.csv]\n";
                 return 0;
@@ -40,6 +40,7 @@ int main(int argc,char** argv) {
             const std::string value=argv[k];
             if (key=="--m") s.m=integer(value);
             else if (key=="--n") s.n=integer(value);
+            else if (key=="--threads") s.threads=integer(value);
             else if (key=="--max-iters") s.max_iterations=integer(value);
             else if (key=="--tol") s.tolerance=positive(value);
             else if (key=="--rtol") s.relative_residual=positive(value);
@@ -50,6 +51,8 @@ int main(int argc,char** argv) {
         }
         if (s.m<4 || s.n<4 || static_cast<long long>(s.m-1)*(s.n-1)>100000000)
             throw std::runtime_error("Require M,N >= 4 and at most 100 million unknowns");
+        if (std::string(poisson::implementation())=="sequential" && s.threads>1)
+            throw std::runtime_error("The sequential binary only uses one thread");
         const double setup_start=poisson::wall_time();
         const poisson::Grid g(s.m,s.n);
         const double setup_seconds=poisson::wall_time()-setup_start;

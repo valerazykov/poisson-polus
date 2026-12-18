@@ -11,7 +11,7 @@ namespace poisson {
 const double xmin = -2.0, xmax = 3.0, ymin = -1.0, ymax = 4.0;
 
 struct Settings {
-    int m = 80, n = 80, max_iterations = 0;
+    int m = 80, n = 80, threads = 0, max_iterations = 0;
     double tolerance = 1e-10, relative_residual = 1e-8;
     std::string output, history, system;
 };
